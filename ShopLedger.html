@@ -290,9 +290,9 @@ let db;
 try { db = JSON.parse(localStorage.getItem('sl')); } catch (e) {}
 db = db || { users: [], shops: [], items: [], tx: [], mail: [], sess: null };
 
-// Pre-populate demo user & shop if empty so first-time visitors can explore immediately!
+// Pre-populate demo user & shop if empty, keeping the opening screen on Login
 if (!db.users.length) {
-  const demoUser = { id: 'demo123', email: 'merchant@example.com', name: 'Demo Merchant', ph: '8c6976e5b5410415bde908bd4dee15dfb167a9c873fc4bb8a81f6f2ab448a918' }; // password: 'admin' or 'demo123'
+  const demoUser = { id: 'demo123', email: 'merchant@example.com', name: 'Demo Merchant', ph: 'd3ad9315b7be5dd53b31a273b3b3aba5defe700808305aa16a3062b76658a791' }; // password: 'demo123'
   const demoShop = { id: 'shop1', uid: 'demo123', name: 'My Retail Store', upi: 'merchant@upi', th: 5 };
   const demoItems = [
     { id: 'i1', sid: 'shop1', name: 'Arabica Coffee Beans 250g', cat: 'Groceries', cost: 180, price: 320, stock: 18, al: 0 },
@@ -316,7 +316,18 @@ if (!db.users.length) {
   demoItems.forEach(i => db.items.push(i));
   demoTx.forEach(t => db.tx.push(t));
   demoMail.forEach(m => db.mail.push(m));
-  db.sess = demoUser.id;
+  db.sess = null;
+  try { localStorage.setItem('sl', JSON.stringify(db)); } catch (e) {}
+} else {
+  // Ensure existing demo user password matches prefilled 'demo123' and start on login once if auto-logged in previously
+  const du = db.users.find(u => u.id === 'demo123');
+  if (du && du.ph === '8c6976e5b5410415bde908bd4dee15dfb167a9c873fc4bb8a81f6f2ab448a918') {
+    du.ph = 'd3ad9315b7be5dd53b31a273b3b3aba5defe700808305aa16a3062b76658a791';
+  }
+  if (!localStorage.getItem('sl_login_first')) {
+    localStorage.setItem('sl_login_first', '1');
+    if (db.sess === 'demo123') db.sess = null;
+  }
   try { localStorage.setItem('sl', JSON.stringify(db)); } catch (e) {}
 }
 
@@ -686,19 +697,21 @@ function authV() {
   <div class="card" style="max-width:390px;margin:6vh auto">
     <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:12px">
       <h2 style="margin:0;font-size:24px">ShopLedger</h2>
-      <button onclick="toggleTheme()" class="pill-link" title="Toggle Dark/Light Mode">
+      <button type="button" onclick="toggleTheme()" class="pill-link" title="Toggle Dark/Light Mode">
         ${currentTheme === 'dark' ? '☀️ Light' : '🌙 Dark'}
       </button>
     </div>
     <p class="mu" style="margin-bottom:16px">Modern inventory, point-of-sale, and profit management right in your browser.</p>
-    ${S.mode === 'up' ? '<p style="margin-bottom:10px"><input id="nm" placeholder="Your Name or Store Manager" style="width:100%"></p>' : ''}
-    <p style="margin-bottom:10px"><input id="em" type="email" placeholder="Email (for receipts & notifications)" style="width:100%" value="${S.mode === 'in' && !db.sess ? 'merchant@example.com' : ''}"></p>
-    <p style="margin-bottom:12px"><input id="pw" type="password" placeholder="Password (5+ characters)" style="width:100%" value="${S.mode === 'in' && !db.sess ? 'demo123' : ''}"></p>
-    ${S.err ? `<p class="rd" style="margin-bottom:12px">${h(S.err)}</p>` : ''}
-    <div class="r" style="margin-bottom:14px">
-      <button class="p" onclick="auth()">${S.mode === 'up' ? 'Create Account' : 'Log In'}</button>
-      <button onclick="S.mode = S.mode === 'up' ? 'in' : 'up'; S.err = ''; render()">${S.mode === 'up' ? 'Have an account? Log In' : 'Sign Up'}</button>
-    </div>
+    <form onsubmit="event.preventDefault();auth()">
+      ${S.mode === 'up' ? '<p style="margin-bottom:10px"><input id="nm" placeholder="Your Name or Store Manager" style="width:100%"></p>' : ''}
+      <p style="margin-bottom:10px"><input id="em" type="email" placeholder="Email (for receipts & notifications)" style="width:100%" value="${S.mode === 'in' && !db.sess ? 'merchant@example.com' : ''}"></p>
+      <p style="margin-bottom:12px"><input id="pw" type="password" placeholder="Password (5+ characters)" style="width:100%" value="${S.mode === 'in' && !db.sess ? 'demo123' : ''}"></p>
+      ${S.err ? `<p class="rd" style="margin-bottom:12px">${h(S.err)}</p>` : ''}
+      <div class="r" style="margin-bottom:14px">
+        <button type="submit" class="p">${S.mode === 'up' ? 'Create Account' : 'Log In'}</button>
+        <button type="button" onclick="S.mode = S.mode === 'up' ? 'in' : 'up'; S.err = ''; render()">${S.mode === 'up' ? 'Have an account? Log In' : 'Sign Up'}</button>
+      </div>
+    </form>
     <div style="background:var(--bg);padding:10px 12px;border-radius:8px;font-size:12px;color:var(--mu);border:1px solid var(--bd)">
       💡 <b>Tip:</b> A demo merchant account is preloaded above. Click <b>Log In</b> to test instantly!
     </div>
