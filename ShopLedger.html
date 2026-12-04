@@ -316,7 +316,15 @@ CREATE TABLE IF NOT EXISTS sl_emails (
   status TEXT,
   preview_url TEXT,
   ts BIGINT NOT NULL
-);`;
+);
+
+GRANT USAGE ON SCHEMA public TO anon, authenticated;
+GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE sl_users, sl_shops, sl_items, sl_transactions, sl_emails TO anon, authenticated;
+ALTER TABLE sl_users DISABLE ROW LEVEL SECURITY;
+ALTER TABLE sl_shops DISABLE ROW LEVEL SECURITY;
+ALTER TABLE sl_items DISABLE ROW LEVEL SECURITY;
+ALTER TABLE sl_transactions DISABLE ROW LEVEL SECURITY;
+ALTER TABLE sl_emails DISABLE ROW LEVEL SECURITY;`;
 
 const $ = s => document.querySelector(s);
 const uid = () => Math.random().toString(36).slice(2, 10);
