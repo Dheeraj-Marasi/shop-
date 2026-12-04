@@ -5,6 +5,7 @@ const morgan = require('morgan');
 
 const activityRoutes = require('./routes/activityRoutes');
 const healthRoutes = require('./routes/healthRoutes');
+const dbRoutes = require('./routes/dbRoutes');
 
 const app = express();
 
@@ -26,6 +27,7 @@ app.use('/sdk', express.static(path.join(__dirname, '..', 'client-sdk')));
 
 // API routes
 app.use('/api/activity', activityRoutes);
+app.use('/api/db', dbRoutes);
 app.use('/api', healthRoutes);
 
 // 404 Handler for undefined API routes

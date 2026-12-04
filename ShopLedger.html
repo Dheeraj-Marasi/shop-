@@ -249,7 +249,7 @@
 <div class="toast-box" id="toasts"></div>
 
 <footer>
-  ShopLedger • Run anywhere in the browser • LocalStorage & Optional SMTP Notifications
+  ShopLedger • Browser Cache + Free Cloud PostgreSQL (Supabase) & Optional Node.js Server DB
 </footer>
 
 <!-- QR Code Generator Lib -->
@@ -258,6 +258,66 @@
 <script src="client-sdk/website-tracker.js" onerror="console.log('Running in client standalone mode')"></script>
 
 <script>
+// Optional: Paste your free Supabase Project URL & Anon Public Key below if you want
+// every visitor/device opening this page to connect automatically without setup.
+const DEFAULT_CLOUD_CONFIG = {
+  url: '', // e.g. 'https://abcdefghijklmno.supabase.co'
+  key: ''  // e.g. 'eyJhbGciOi...' (anon/publishable public key ONLY)
+};
+
+const SQL_SCHEMA = `CREATE TABLE IF NOT EXISTS sl_users (
+  id TEXT PRIMARY KEY,
+  email TEXT UNIQUE NOT NULL,
+  name TEXT NOT NULL,
+  ph TEXT NOT NULL,
+  created_at TIMESTAMPTZ DEFAULT NOW()
+);
+
+CREATE TABLE IF NOT EXISTS sl_shops (
+  id TEXT PRIMARY KEY,
+  uid TEXT NOT NULL,
+  name TEXT NOT NULL,
+  upi TEXT DEFAULT '',
+  th INTEGER DEFAULT 5,
+  created_at TIMESTAMPTZ DEFAULT NOW()
+);
+
+CREATE TABLE IF NOT EXISTS sl_items (
+  id TEXT PRIMARY KEY,
+  sid TEXT NOT NULL,
+  name TEXT NOT NULL,
+  cat TEXT DEFAULT 'General',
+  cost NUMERIC DEFAULT 0,
+  price NUMERIC DEFAULT 0,
+  stock INTEGER DEFAULT 0,
+  al INTEGER DEFAULT 0,
+  created_at TIMESTAMPTZ DEFAULT NOW()
+);
+
+CREATE TABLE IF NOT EXISTS sl_transactions (
+  id TEXT PRIMARY KEY,
+  sid TEXT NOT NULL,
+  iid TEXT NOT NULL,
+  type TEXT NOT NULL,
+  qty INTEGER NOT NULL,
+  cost NUMERIC DEFAULT 0,
+  price NUMERIC DEFAULT 0,
+  bill TEXT,
+  m TEXT,
+  ts BIGINT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS sl_emails (
+  id TEXT PRIMARY KEY,
+  uid TEXT NOT NULL,
+  subj TEXT NOT NULL,
+  body TEXT,
+  type TEXT,
+  status TEXT,
+  preview_url TEXT,
+  ts BIGINT NOT NULL
+);`;
+
 const $ = s => document.querySelector(s);
 const uid = () => Math.random().toString(36).slice(2, 10);
 const h = s => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
@@ -265,6 +325,34 @@ const fm = n => '₹' + (+n || 0).toLocaleString('en-IN', { maximumFractionDigit
 const hash = async p => [...new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(p)))].map(b => b.toString(16).padStart(2, '0')).join('');
 const dt = t => new Date(t).toLocaleString('en-IN', { dateStyle: 'medium', timeStyle: 'short' });
 const val = id => ($('#' + id) ? $('#' + id).value.trim() : '');
+
+// Parse #cloud=... share link if provided
+(function loadCloudFromHash() {
+  try {
+    if (location.hash && location.hash.startsWith('#cloud=')) {
+      const decoded = JSON.parse(atob(decodeURIComponent(location.hash.slice(7))));
+      if (decoded && decoded.url && decoded.key) {
+        localStorage.setItem('sl_cloud', JSON.stringify({ url: decoded.url.trim().replace(/\/+$/, ''), key: decoded.key.trim() }));
+        history.replaceState(null, '', location.pathname + location.search);
+      }
+    }
+  } catch (e) {
+    console.warn('Invalid cloud sync link:', e);
+  }
+})();
+
+function getCloudCfg() {
+  try {
+    const saved = JSON.parse(localStorage.getItem('sl_cloud') || 'null');
+    if (saved && saved.url && saved.key) return saved;
+  } catch (e) {}
+  if (DEFAULT_CLOUD_CONFIG.url && DEFAULT_CLOUD_CONFIG.key) {
+    return { url: DEFAULT_CLOUD_CONFIG.url.replace(/\/+$/, ''), key: DEFAULT_CLOUD_CONFIG.key };
+  }
+  return null;
+}
+
+const cloudReady = () => Boolean(getCloudCfg());
 
 // Dark mode management
 let currentTheme = localStorage.getItem('sl_theme') || 'auto';
@@ -331,7 +419,20 @@ if (!db.users.length) {
   try { localStorage.setItem('sl', JSON.stringify(db)); } catch (e) {}
 }
 
-const sv = () => { try { localStorage.setItem('sl', JSON.stringify(db)); } catch (e) {} };
+let serverSyncTimer = null;
+const sv = () => {
+  try { localStorage.setItem('sl', JSON.stringify(db)); } catch (e) {}
+  if (S.serviceOnline && !cloudReady()) {
+    clearTimeout(serverSyncTimer);
+    serverSyncTimer = setTimeout(() => {
+      fetch('/api/db/state', {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ users: db.users, shops: db.shops, items: db.items, tx: db.tx, mail: db.mail })
+      }).catch(() => {});
+    }, 250);
+  }
+};
 
 let S = {
   tab: 'dash',
@@ -346,7 +447,11 @@ let S = {
   mode: 'in',
   qr: null,
   serviceOnline: false,
-  serviceMode: 'checking'
+  serviceMode: 'checking',
+  cloudStatus: cloudReady() ? 'connected' : 'off',
+  cloudErr: '',
+  cloudBusy: false,
+  lastSync: null
 };
 
 const me = () => db.users.find(u => u.id === db.sess);
@@ -354,6 +459,225 @@ const shops = () => db.shops.filter(s => s.uid === db.sess);
 const shop = () => shops().find(s => s.id === S.shopId) || shops()[0];
 const items = () => (shop() ? db.items.filter(i => i.sid === shop().id) : []);
 const txs = () => (shop() ? db.tx.filter(t => t.sid === shop().id) : []);
+
+/* Supabase Cloud PostgreSQL Sync Layer */
+async function sbReq(path, opts = {}) {
+  const cfg = getCloudCfg();
+  if (!cfg) throw new Error('Cloud database not configured');
+  const url = cfg.url.replace(/\/+$/, '') + '/rest/v1/' + path;
+  const headers = Object.assign({
+    apikey: cfg.key,
+    Authorization: 'Bearer ' + cfg.key,
+    'Content-Type': 'application/json'
+  }, opts.headers || {});
+  const res = await fetch(url, {
+    method: opts.method || 'GET',
+    headers,
+    body: opts.body ? JSON.stringify(opts.body) : undefined
+  });
+  if (!res.ok) {
+    let msg = `HTTP ${res.status}`;
+    try {
+      const errJson = await res.json();
+      msg = errJson.message || errJson.hint || errJson.error || msg;
+    } catch (e) {}
+    throw new Error(msg);
+  }
+  const txt = await res.text();
+  return txt ? JSON.parse(txt) : null;
+}
+
+function mapMailToCloud(m) {
+  return {
+    id: m.id,
+    uid: m.uid,
+    subj: m.subj,
+    body: m.body || '',
+    type: m.type || 'custom',
+    status: m.status || 'saved',
+    preview_url: m.previewUrl || null,
+    ts: Number(m.ts) || Date.now()
+  };
+}
+
+function mapTxToCloud(t) {
+  return {
+    id: t.id,
+    sid: t.sid,
+    iid: t.iid,
+    type: t.type,
+    qty: Number(t.qty) || 0,
+    cost: Number(t.cost) || 0,
+    price: Number(t.price) || 0,
+    bill: t.bill || null,
+    m: t.m || null,
+    ts: Number(t.ts) || Date.now()
+  };
+}
+
+async function cloudUpsert(table, rows) {
+  if (!cloudReady() || !rows || !rows.length) return;
+  try {
+    await sbReq(`${table}?on_conflict=id`, {
+      method: 'POST',
+      headers: { Prefer: 'resolution=merge-duplicates,return=minimal' },
+      body: rows
+    });
+    S.cloudStatus = 'connected';
+    S.cloudErr = '';
+    S.lastSync = Date.now();
+  } catch (e) {
+    console.warn(`Cloud upsert (${table}) failed:`, e.message);
+    S.cloudStatus = 'error';
+    S.cloudErr = e.message;
+  }
+}
+
+async function cloudDelete(table, col, valStr) {
+  if (!cloudReady()) return;
+  try {
+    await sbReq(`${table}?${col}=eq.${encodeURIComponent(valStr)}`, {
+      method: 'DELETE',
+      headers: { Prefer: 'return=minimal' }
+    });
+    S.lastSync = Date.now();
+  } catch (e) {
+    console.warn(`Cloud delete (${table}) failed:`, e.message);
+  }
+}
+
+async function cloudPushAll() {
+  await Promise.all([
+    cloudUpsert('sl_users', db.users.map(u => ({ id: u.id, email: u.email, name: u.name, ph: u.ph }))),
+    cloudUpsert('sl_shops', db.shops.map(s => ({ id: s.id, uid: s.uid, name: s.name, upi: s.upi || '', th: Number(s.th) || 5 }))),
+    cloudUpsert('sl_items', db.items.map(i => ({ id: i.id, sid: i.sid, name: i.name, cat: i.cat || 'General', cost: Number(i.cost) || 0, price: Number(i.price) || 0, stock: Number(i.stock) || 0, al: Number(i.al) || 0 }))),
+    cloudUpsert('sl_transactions', db.tx.map(mapTxToCloud)),
+    cloudUpsert('sl_emails', db.mail.map(mapMailToCloud))
+  ]);
+}
+
+async function cloudPull(silent = true) {
+  if (!cloudReady()) return false;
+  try {
+    const [rUsers, rShops, rItems, rTx, rMail] = await Promise.all([
+      sbReq('sl_users?select=*'),
+      sbReq('sl_shops?select=*'),
+      sbReq('sl_items?select=*'),
+      sbReq('sl_transactions?select=*&order=ts.desc'),
+      sbReq('sl_emails?select=*&order=ts.desc')
+    ]);
+
+    if (!rUsers.length && !rShops.length && db.users.length) {
+      // First-time empty cloud DB: seed it with current local data
+      await cloudPushAll();
+    } else {
+      // Merge remote data (remote takes precedence on matching IDs; push any local-only custom records)
+      const mergeList = (remoteArr, localArr, mapFn) => {
+        const mappedRemote = remoteArr.map(mapFn);
+        const rIds = new Set(mappedRemote.map(x => x.id));
+        const localOnly = localArr.filter(x => !rIds.has(x.id) && !['demo123', 'shop1', 'i1', 'i2', 'i3', 'i4', 't1', 't2', 't3', 't4', 'm1', 'm2', 'm3'].includes(x.id));
+        return { merged: [...mappedRemote, ...localOnly], localOnly };
+      };
+
+      const uRes = mergeList(rUsers, db.users, r => ({ id: r.id, email: r.email, name: r.name, ph: r.ph }));
+      const sRes = mergeList(rShops, db.shops, r => ({ id: r.id, uid: r.uid, name: r.name, upi: r.upi || '', th: +r.th || 5 }));
+      const iRes = mergeList(rItems, db.items, r => ({ id: r.id, sid: r.sid, name: r.name, cat: r.cat || 'General', cost: +r.cost || 0, price: +r.price || 0, stock: +r.stock || 0, al: +r.al || 0 }));
+      const tRes = mergeList(rTx, db.tx, r => ({ id: r.id, sid: r.sid, iid: r.iid, type: r.type, qty: +r.qty || 0, cost: +r.cost || 0, price: +r.price || 0, ts: +r.ts || Date.now(), bill: r.bill || undefined, m: r.m || undefined }));
+      const mRes = mergeList(rMail, db.mail, r => ({ id: r.id, uid: r.uid, ts: +r.ts || Date.now(), subj: r.subj, body: r.body || '', type: r.type || 'custom', status: r.status || 'saved', previewUrl: r.preview_url || null }));
+
+      db.users = uRes.merged;
+      db.shops = sRes.merged;
+      db.items = iRes.merged;
+      db.tx = tRes.merged;
+      db.mail = mRes.merged;
+
+      if (uRes.localOnly.length) await cloudUpsert('sl_users', uRes.localOnly);
+      if (sRes.localOnly.length) await cloudUpsert('sl_shops', sRes.localOnly);
+      if (iRes.localOnly.length) await cloudUpsert('sl_items', iRes.localOnly);
+      if (tRes.localOnly.length) await cloudUpsert('sl_transactions', tRes.localOnly.map(mapTxToCloud));
+      if (mRes.localOnly.length) await cloudUpsert('sl_emails', mRes.localOnly.map(mapMailToCloud));
+    }
+
+    S.cloudStatus = 'connected';
+    S.cloudErr = '';
+    S.lastSync = Date.now();
+    sv();
+    render();
+    if (!silent) showToast('☁️ Database synced with Supabase PostgreSQL!');
+    return true;
+  } catch (e) {
+    console.warn('Cloud sync failed:', e.message);
+    S.cloudStatus = 'error';
+    S.cloudErr = e.message;
+    render();
+    if (!silent) alert('Database connection failed: ' + e.message);
+    return false;
+  }
+}
+
+async function connectCloud() {
+  const url = val('sbUrl').replace(/\/+$/, '');
+  const key = val('sbKey');
+  S.cloudErr = '';
+  if (!/^https:\/\/[a-z0-9-]+\.supabase\.co$/i.test(url) && !url.startsWith('https://')) {
+    S.cloudErr = 'Enter a valid Supabase Project URL (e.g. https://xxxx.supabase.co).';
+    return render();
+  }
+  if (!key || key.length < 20) {
+    S.cloudErr = 'Enter a valid Supabase Anon / Publishable API Key.';
+    return render();
+  }
+  // Basic safety check to prevent accidentally pasting a service_role JWT
+  try {
+    const parts = key.split('.');
+    if (parts.length === 3) {
+      const payload = JSON.parse(atob(parts[1]));
+      if (payload.role === 'service_role') {
+        S.cloudErr = 'Security Warning: Never use the secret service_role key in a browser! Please use the public "anon" key instead.';
+        return render();
+      }
+    }
+  } catch (e) {}
+
+  S.cloudBusy = true;
+  render();
+  localStorage.setItem('sl_cloud', JSON.stringify({ url, key }));
+  const ok = await cloudPull(false);
+  S.cloudBusy = false;
+  if (!ok) {
+    localStorage.removeItem('sl_cloud');
+    S.cloudStatus = 'off';
+  } else {
+    S.modal = null;
+  }
+  render();
+}
+
+function disconnectCloud() {
+  if (!confirm('Disconnect Cloud Database? Your data remains safely in Supabase and your browser cache.')) return;
+  localStorage.removeItem('sl_cloud');
+  S.cloudStatus = 'off';
+  S.cloudErr = '';
+  render();
+}
+
+function copySqlSchema() {
+  navigator.clipboard.writeText(SQL_SCHEMA).then(
+    () => showToast('📋 SQL Schema copied! Paste & Run in Supabase SQL Editor.'),
+    () => alert('Copy failed. Please copy the SQL manually from the box.')
+  );
+}
+
+function copySyncLink() {
+  const cfg = getCloudCfg();
+  if (!cfg) return;
+  const token = encodeURIComponent(btoa(JSON.stringify(cfg)));
+  const link = `${location.origin}${location.pathname}#cloud=${token}`;
+  navigator.clipboard.writeText(link).then(
+    () => showToast('🔗 Device Sync Link copied! Open it on any phone or PC to auto-connect.'),
+    () => prompt('Copy this Device Sync Link:', link)
+  );
+}
 
 // Toast Notification
 function showToast(title, previewUrl) {
@@ -363,17 +687,18 @@ function showToast(title, previewUrl) {
   t.className = 'toast';
   t.innerHTML = `
     <div style="font-weight:600; margin-bottom:2px;">${h(title)}</div>
-    ${previewUrl ? `<a href="${previewUrl}" target="_blank" class="preview-btn">🔗 Open Live Email Preview</a>` : '<div class="k">Saved to in-app records</div>'}
+    ${previewUrl ? `<a href="${previewUrl}" target="_blank" class="preview-btn">🔗 Open Live Email Preview</a>` : '<div class="k">Saved to database</div>'}
   `;
   c.appendChild(t);
   setTimeout(() => { t.style.opacity = '0'; setTimeout(() => t.remove(), 300); }, 6500);
 }
 
-// Check Backend Email Service Health (only checks if on same origin or localhost)
+// Check Backend Email & Server DB Health
 async function checkServiceHealth() {
   if (location.protocol === 'file:') {
     S.serviceOnline = false;
     S.serviceMode = 'local';
+    if (cloudReady()) await cloudPull(true);
     return render();
   }
   try {
@@ -382,6 +707,24 @@ async function checkServiceHealth() {
       const data = await res.json();
       S.serviceOnline = true;
       S.serviceMode = data.mailer?.mode || 'active';
+      if (!cloudReady()) {
+        try {
+          const dbRes = await fetch('/api/db/state');
+          if (dbRes.ok) {
+            const sData = await dbRes.json();
+            if (sData.users && sData.users.length) {
+              db.users = sData.users;
+              db.shops = sData.shops || [];
+              db.items = sData.items || [];
+              db.tx = sData.tx || [];
+              db.mail = sData.mail || [];
+              localStorage.setItem('sl', JSON.stringify(db));
+            } else {
+              sv();
+            }
+          }
+        } catch (e) {}
+      }
     } else {
       S.serviceOnline = false;
       S.serviceMode = 'local';
@@ -390,6 +733,7 @@ async function checkServiceHealth() {
     S.serviceOnline = false;
     S.serviceMode = 'local';
   }
+  if (cloudReady()) await cloudPull(true);
   render();
 }
 
@@ -454,6 +798,7 @@ async function sendRealEmail(activityType, subj, body, details = {}, severity = 
   }
 
   sv();
+  cloudUpsert('sl_emails', [mapMailToCloud(mailRecord)]);
   render();
 }
 
@@ -464,6 +809,9 @@ async function auth() {
   if (!/^\S+@\S+\.\S+$/.test(e) || p.length < 5) {
     S.err = 'Enter a valid email and a password of 5+ characters.';
     return render();
+  }
+  if (cloudReady()) {
+    await cloudPull(true);
   }
   const ph = await hash(p), u = db.users.find(x => x.email === e);
 
@@ -476,6 +824,7 @@ async function auth() {
     db.users.push(n);
     db.sess = n.id;
     sv();
+    await cloudUpsert('sl_users', [{ id: n.id, email: n.email, name: n.name, ph: n.ph }]);
     sendRealEmail('signup', 'Welcome to ShopLedger', `Your account was created successfully. Create your first shop to get started!`, { 'User Name': n.name, 'Email': n.email });
   } else {
     if (!u || u.ph !== ph) {
@@ -507,6 +856,7 @@ function newShop() {
   S.shopId = s.id;
   S.modal = null;
   sv();
+  cloudUpsert('sl_shops', [{ id: s.id, uid: s.uid, name: s.name, upi: s.upi || '', th: Number(s.th) || 5 }]);
   sendRealEmail('shop_created', 'New shop created: ' + n, `Shop "${n}" was created with low-stock threshold ${s.th}.`, { 'Shop Name': n, 'UPI ID': s.upi || 'None', 'Threshold': s.th });
   render();
 }
@@ -528,13 +878,16 @@ function addItem() {
     return render();
   }
   const i = { id: uid(), sid: shop().id, name: n, cat: val('icat') || 'General', cost: c, price: p, stock: q, al: 0 };
+  const tx = { id: uid(), sid: i.sid, iid: i.id, type: 'RESTOCK', qty: q, cost: c, price: p, ts: Date.now() };
   db.items.push(i);
-  db.tx.push({ id: uid(), sid: i.sid, iid: i.id, type: 'RESTOCK', qty: q, cost: c, price: p, ts: Date.now() });
+  db.tx.push(tx);
   sendRealEmail('item_added', 'Item added: ' + n, `${n} added to ${shop().name} with ${q} units.`, { 'Item': n, 'Qty': q, 'Cost': fm(c), 'Price': fm(p) });
   chk(i);
   S.modal = null;
   S.err = '';
   sv();
+  cloudUpsert('sl_items', [i]);
+  cloudUpsert('sl_transactions', [mapTxToCloud(tx)]);
   render();
 }
 
@@ -546,12 +899,15 @@ function restock() {
   }
   i.stock += q;
   i.cost = c;
-  db.tx.push({ id: uid(), sid: i.sid, iid: i.id, type: 'RESTOCK', qty: q, cost: c, price: i.price, ts: Date.now() });
+  const tx = { id: uid(), sid: i.sid, iid: i.id, type: 'RESTOCK', qty: q, cost: c, price: i.price, ts: Date.now() };
+  db.tx.push(tx);
   sendRealEmail('restock', 'Restocked: ' + i.name, `${q} units of ${i.name} added. New stock: ${i.stock}.`, { 'Item': i.name, 'Added': `+${q}`, 'New Stock': i.stock, 'Cost': fm(c) });
   chk(i);
   S.modal = null;
   S.err = '';
   sv();
+  cloudUpsert('sl_items', [i]);
+  cloudUpsert('sl_transactions', [mapTxToCloud(tx)]);
   render();
 }
 
@@ -561,6 +917,7 @@ function delItem(id) {
   db.items = db.items.filter(x => x.id !== id);
   sendRealEmail('item_deleted', 'Item deleted: ' + i.name, `${i.name} was removed from ${shop().name}.`, { 'Item': i.name });
   sv();
+  cloudDelete('sl_items', 'id', id);
   render();
 }
 
@@ -601,12 +958,17 @@ function pay(m) {
 function done(m) {
   const T = total(), bill = uid();
   const saleItems = [];
+  const updatedItems = [];
+  const newTxs = [];
   
   S.cart.forEach(c => {
     const i = db.items.find(x => x.id === c.id);
     i.stock -= c.q;
+    updatedItems.push(i);
     saleItems.push({ name: i.name, qty: c.q, price: fm(c.q * i.price) });
-    db.tx.push({ id: uid(), sid: i.sid, iid: i.id, type: 'SALE', qty: c.q, cost: i.cost, price: i.price, ts: Date.now(), bill, m });
+    const tx = { id: uid(), sid: i.sid, iid: i.id, type: 'SALE', qty: c.q, cost: i.cost, price: i.price, ts: Date.now(), bill, m };
+    db.tx.push(tx);
+    newTxs.push(mapTxToCloud(tx));
     chk(i);
   });
 
@@ -622,7 +984,9 @@ function done(m) {
   S.modal = null;
   S.err = '';
   sv();
-  alert('Sale of ' + fm(T) + ' recorded (' + m + ')! Receipt saved to in-app Emails.');
+  cloudUpsert('sl_items', updatedItems);
+  cloudUpsert('sl_transactions', newTxs);
+  alert('Sale of ' + fm(T) + ' recorded (' + m + ')! Receipt saved to database.');
 }
 
 function shopQR() {
@@ -631,8 +995,10 @@ function shopQR() {
 }
 
 function setUpi() {
-  shop().upi = val('su2');
+  const s = shop();
+  s.upi = val('su2');
   sv();
+  cloudUpsert('sl_shops', [{ id: s.id, uid: s.uid, name: s.name, upi: s.upi || '', th: Number(s.th) || 5 }]);
   render();
 }
 
@@ -655,12 +1021,13 @@ function importData(evt) {
   const file = evt.target.files[0];
   if (!file) return;
   const reader = new FileReader();
-  reader.onload = e => {
+  reader.onload = async e => {
     try {
       const parsed = JSON.parse(e.target.result);
       if (parsed && Array.isArray(parsed.users) && Array.isArray(parsed.shops)) {
         db = parsed;
         sv();
+        if (cloudReady()) await cloudPushAll();
         alert('Database restored successfully!');
         render();
       } else {
@@ -692,14 +1059,27 @@ function stats() {
 
 const badge = i => i.stock === 0 ? '<span class="b out">Out of stock</span>' : low(i) ? '<span class="b low">Restock needed</span>' : '<span class="b ok">OK</span>';
 
+function dbPillBtn() {
+  if (cloudReady()) {
+    return `<button type="button" onclick="S.modal={t:'db'};S.cloudErr='';render()" class="pill-link" style="border-color:#10b981;color:#059669" title="Connected to Free Supabase PostgreSQL Cloud DB">🟢 Cloud DB</button>`;
+  }
+  if (S.serviceOnline) {
+    return `<button type="button" onclick="S.modal={t:'db'};S.cloudErr='';render()" class="pill-link" style="border-color:#3b82f6;color:#2563eb" title="Connected to Local Server DB">🖥️ Server DB</button>`;
+  }
+  return `<button type="button" onclick="S.modal={t:'db'};S.cloudErr='';render()" class="pill-link" title="Connect Free Cloud Database (Supabase)">☁️ Connect DB</button>`;
+}
+
 function authV() {
   return `
-  <div class="card" style="max-width:390px;margin:6vh auto">
-    <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:12px">
+  <div class="card" style="max-width:400px;margin:6vh auto">
+    <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:12px;gap:8px">
       <h2 style="margin:0;font-size:24px">ShopLedger</h2>
-      <button type="button" onclick="toggleTheme()" class="pill-link" title="Toggle Dark/Light Mode">
-        ${currentTheme === 'dark' ? '☀️ Light' : '🌙 Dark'}
-      </button>
+      <div style="display:flex;gap:6px;align-items:center">
+        ${dbPillBtn()}
+        <button type="button" onclick="toggleTheme()" class="pill-link" title="Toggle Dark/Light Mode">
+          ${currentTheme === 'dark' ? '☀️' : '🌙'}
+        </button>
+      </div>
     </div>
     <p class="mu" style="margin-bottom:16px">Modern inventory, point-of-sale, and profit management right in your browser.</p>
     <form onsubmit="event.preventDefault();auth()">
@@ -713,7 +1093,7 @@ function authV() {
       </div>
     </form>
     <div style="background:var(--bg);padding:10px 12px;border-radius:8px;font-size:12px;color:var(--mu);border:1px solid var(--bd)">
-      💡 <b>Tip:</b> A demo merchant account is preloaded above. Click <b>Log In</b> to test instantly!
+      💡 <b>Tip:</b> Click <b>Log In</b> to try the demo, or click <b>☁️ Connect DB</b> above to save everything to a free PostgreSQL database you can access anywhere!
     </div>
   </div>`;
 }
@@ -901,8 +1281,10 @@ async function sendManualTestEmail() {
 
 function clearMailHistory() {
   if (!confirm('Clear your in-app notification history?')) return;
-  db.mail = db.mail.filter(m => m.uid !== db.sess);
+  const uidToClear = db.sess;
+  db.mail = db.mail.filter(m => m.uid !== uidToClear);
   sv();
+  cloudDelete('sl_emails', 'uid', uidToClear);
   render();
 }
 
@@ -1016,6 +1398,51 @@ function modalV() {
     </div>`;
   }
 
+  if (m.t === 'db') {
+    const cfg = getCloudCfg();
+    const isConnected = cloudReady();
+    b = `
+    <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px">
+      <h3 style="margin:0">☁️ Free Cloud Database</h3>
+      <span class="b ${isConnected ? 'ok' : S.serviceOnline ? 'info-b' : 'low'}">
+        ${isConnected ? 'SUPABASE CONNECTED' : S.serviceOnline ? 'NODE SERVER DB' : 'BROWSER ONLY'}
+      </span>
+    </div>
+    <p class="mu" style="font-size:13px;margin-bottom:10px">
+      Store users, shops, products, sales & receipts in a <b>100% Free PostgreSQL Database (Supabase)</b> that you can view, edit, export, and access from any device.
+    </p>
+    <div style="background:var(--bg);padding:10px;border-radius:8px;border:1px solid var(--bd);font-size:12px;margin-bottom:12px">
+      <b>Stored Records:</b> ${db.users.length} users • ${db.shops.length} shops • ${db.items.length} products • ${db.tx.length} transactions • ${db.mail.length} emails
+      ${S.lastSync ? `<div class="k" style="margin-top:4px">Last synced: ${dt(S.lastSync)}</div>` : ''}
+    </div>
+    ${isConnected ? `
+      <div class="r" style="margin-bottom:10px">
+        <button class="p" onclick="cloudPull(false)">🔄 Sync Now</button>
+        <button onclick="copySyncLink()">🔗 Copy Device Sync Link</button>
+      </div>
+      <div class="r" style="margin-bottom:12px">
+        <a href="https://supabase.com/dashboard" target="_blank" class="pill-link" style="flex:1;justify-content:center;padding:8px">📊 Open Supabase Tables</a>
+        <button class="d" onclick="disconnectCloud()">Disconnect</button>
+      </div>
+    ` : `
+      <div style="font-size:12px;line-height:1.5;margin-bottom:10px">
+        <b>Quick Free Setup (2 mins, $0/month):</b><br>
+        1. Create a free project at <a href="https://supabase.com" target="_blank" style="color:var(--ac)">supabase.com</a><br>
+        2. Open <b>SQL Editor</b>, click below to copy the SQL, and click <b>Run</b>:<br>
+        <button type="button" onclick="copySqlSchema()" style="margin:6px 0;padding:5px 10px;font-size:12px">📋 Copy SQL Table Schema</button><br>
+        3. Go to <b>Project Settings → API</b> and paste your URL & <b>anon public</b> key below:
+      </div>
+      <p style="margin-bottom:8px"><input id="sbUrl" placeholder="Project URL (https://xxxx.supabase.co)" style="width:100%" value="${h(cfg?.url || '')}"></p>
+      <p style="margin-bottom:10px"><input id="sbKey" placeholder="Anon Public Key (eyJ...)" style="width:100%" value="${h(cfg?.key || '')}"></p>
+      ${S.cloudErr ? `<p class="rd" style="font-size:13px;margin-bottom:10px">${h(S.cloudErr)}</p>` : ''}
+      <div class="r" style="margin-bottom:8px">
+        <button class="p" ${S.cloudBusy ? 'disabled' : ''} onclick="connectCloud()">${S.cloudBusy ? 'Connecting...' : '☁️ Connect & Sync Now'}</button>
+        <button onclick="S.modal=null;render()">Close</button>
+      </div>
+    `}
+    ${isConnected ? `<div class="r"><button onclick="S.modal=null;render()">Close</button></div>` : ''}`;
+  }
+
   return `<div class="m"><div class="card">${b}</div></div>`;
 }
 
@@ -1026,6 +1453,7 @@ function appV() {
     <div class="header-bar">
       <div><b>Welcome, ${h(me().name)}</b></div>
       <div style="display:flex; gap:8px; align-items:center;">
+        ${dbPillBtn()}
         <button onclick="toggleTheme()" class="pill-link">${currentTheme === 'dark' ? '☀️' : '🌙'}</button>
         <button onclick="logout()">Log out</button>
       </div>
@@ -1059,6 +1487,7 @@ function appV() {
       <button onclick="shopQR()" class="pill-link">📱 Shop QR</button>
     </div>
     <div style="display:flex; gap:8px; align-items:center; flex-wrap:wrap;">
+      ${dbPillBtn()}
       <button onclick="exportData()" class="pill-link" title="Export database backup">💾 Export</button>
       <button onclick="triggerImport()" class="pill-link" title="Restore database backup">📥 Import</button>
       <input type="file" id="importFile" style="display:none" accept=".json" onchange="importData(event)">

@@ -12,7 +12,8 @@ id_rsa*
 id_ed25519*
 *_key*
 
-# Logs
+# Logs & local database data
+data/
 logs
 *.log
 npm-debug.log*

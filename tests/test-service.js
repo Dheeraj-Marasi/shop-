@@ -152,6 +152,40 @@ async function runTests() {
       }
     });
 
+    // Test 9: Database state persistence endpoints
+    await assert('PUT & GET /api/db/state persists and retrieves ShopLedger state', async () => {
+      const fs = require('fs');
+      const { DB_FILE } = require('../src/services/dbStore');
+      const hadFile = fs.existsSync(DB_FILE);
+      const prev = hadFile ? fs.readFileSync(DB_FILE, 'utf8') : null;
+      try {
+        const sample = {
+          users: [{ id: 'u1', email: 'dbtest@example.com', name: 'DB Test', ph: 'abc' }],
+          shops: [{ id: 's1', uid: 'u1', name: 'Test Shop', upi: '', th: 5 }],
+          items: [],
+          tx: [],
+          mail: []
+        };
+        const putRes = await fetch(`${baseUrl}/api/db/state`, {
+          method: 'PUT',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(sample)
+        });
+        const putData = await putRes.json();
+        if (putRes.status !== 200 || !putData.success || putData.counts.users !== 1) {
+          throw new Error('Expected PUT /api/db/state to save 1 user');
+        }
+        const getRes = await fetch(`${baseUrl}/api/db/state`);
+        const getData = await getRes.json();
+        if (getRes.status !== 200 || !getData.success || getData.shops[0]?.name !== 'Test Shop') {
+          throw new Error('Expected GET /api/db/state to return saved shop');
+        }
+      } finally {
+        if (hadFile) fs.writeFileSync(DB_FILE, prev, 'utf8');
+        else if (fs.existsSync(DB_FILE)) fs.unlinkSync(DB_FILE);
+      }
+    });
+
   } finally {
     server.close();
   }
