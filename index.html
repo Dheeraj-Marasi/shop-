@@ -467,9 +467,11 @@ async function sbReq(path, opts = {}) {
   const url = cfg.url.replace(/\/+$/, '') + '/rest/v1/' + path;
   const headers = Object.assign({
     apikey: cfg.key,
-    Authorization: 'Bearer ' + cfg.key,
     'Content-Type': 'application/json'
   }, opts.headers || {});
+  if (cfg.key.startsWith('eyJ')) {
+    headers.Authorization = 'Bearer ' + cfg.key;
+  }
   const res = await fetch(url, {
     method: opts.method || 'GET',
     headers,
@@ -616,15 +618,22 @@ async function cloudPull(silent = true) {
 }
 
 async function connectCloud() {
-  const url = val('sbUrl').replace(/\/+$/, '');
+  let url = val('sbUrl').replace(/\/+$/, '');
   const key = val('sbKey');
   S.cloudErr = '';
+  if (/^[a-z0-9]{15,30}$/i.test(url)) {
+    url = `https://${url}.supabase.co`;
+  }
   if (!/^https:\/\/[a-z0-9-]+\.supabase\.co$/i.test(url) && !url.startsWith('https://')) {
-    S.cloudErr = 'Enter a valid Supabase Project URL (e.g. https://xxxx.supabase.co).';
+    S.cloudErr = 'Enter your Supabase Project URL (https://xxxx.supabase.co) or Project ID.';
     return render();
   }
   if (!key || key.length < 20) {
-    S.cloudErr = 'Enter a valid Supabase Anon / Publishable API Key.';
+    S.cloudErr = 'Enter a valid Supabase Publishable (sb_publishable_...) or Anon (eyJ...) key.';
+    return render();
+  }
+  if (key.startsWith('sb_secret_')) {
+    S.cloudErr = 'Security Warning: Never use a secret key (sb_secret_...) in a browser! Please use the Publishable key (sb_publishable_...) instead.';
     return render();
   }
   // Basic safety check to prevent accidentally pasting a service_role JWT
@@ -633,7 +642,7 @@ async function connectCloud() {
     if (parts.length === 3) {
       const payload = JSON.parse(atob(parts[1]));
       if (payload.role === 'service_role') {
-        S.cloudErr = 'Security Warning: Never use the secret service_role key in a browser! Please use the public "anon" key instead.';
+        S.cloudErr = 'Security Warning: Never use the secret service_role key in a browser! Please use the public "anon" or "publishable" key instead.';
         return render();
       }
     }
@@ -1428,12 +1437,12 @@ function modalV() {
       <div style="font-size:12px;line-height:1.5;margin-bottom:10px">
         <b>Quick Free Setup (2 mins, $0/month):</b><br>
         1. Create a free project at <a href="https://supabase.com" target="_blank" style="color:var(--ac)">supabase.com</a><br>
-        2. Open <b>SQL Editor</b>, click below to copy the SQL, and click <b>Run</b>:<br>
+        2. Open <b>SQL Editor</b> (left sidebar), copy &amp; run this SQL:<br>
         <button type="button" onclick="copySqlSchema()" style="margin:6px 0;padding:5px 10px;font-size:12px">📋 Copy SQL Table Schema</button><br>
-        3. Go to <b>Project Settings → API</b> and paste your URL & <b>anon public</b> key below:
+        3. In <b>Project Settings</b>: copy <b>Data API</b> URL (or <b>Project ID</b>) and copy your <b>Publishable key</b> from <b>API Keys</b>:
       </div>
-      <p style="margin-bottom:8px"><input id="sbUrl" placeholder="Project URL (https://xxxx.supabase.co)" style="width:100%" value="${h(cfg?.url || '')}"></p>
-      <p style="margin-bottom:10px"><input id="sbKey" placeholder="Anon Public Key (eyJ...)" style="width:100%" value="${h(cfg?.key || '')}"></p>
+      <p style="margin-bottom:8px"><input id="sbUrl" placeholder="Project URL (https://xxxx.supabase.co) or Project ID" style="width:100%" value="${h(cfg?.url || '')}"></p>
+      <p style="margin-bottom:10px"><input id="sbKey" placeholder="Publishable Key (sb_publishable_... or eyJ...)" style="width:100%" value="${h(cfg?.key || '')}"></p>
       ${S.cloudErr ? `<p class="rd" style="font-size:13px;margin-bottom:10px">${h(S.cloudErr)}</p>` : ''}
       <div class="r" style="margin-bottom:8px">
         <button class="p" ${S.cloudBusy ? 'disabled' : ''} onclick="connectCloud()">${S.cloudBusy ? 'Connecting...' : '☁️ Connect & Sync Now'}</button>
